@@ -1,7 +1,7 @@
 {
   "ollama": {
     "current_index": 2,
-    "last_updated": "2026-12-15T03:48:19.012087"
+    "last_updated": "2026-12-15T06:22:26.992566"
   },
   "gemini_tts": {
     "current_index": 0
@@ -10,15 +10,15 @@
     "current_index": 131
   },
   "openrouter": {
-    "current_index": 1,
-    "last_updated": "2026-12-15T03:48:47.517528"
+    "current_index": 0,
+    "last_updated": "2026-12-15T06:22:45.340804"
   },
   "groq": {
     "current_index": 0,
-    "last_updated": "2026-12-15T03:48:19.572364"
+    "last_updated": "2026-12-15T06:22:27.080739"
   },
   "gemini_text": {
-    "current_index": 1,
-    "last_updated": "2026-12-15T03:48:23.788205"
+    "current_index": 0,
+    "last_updated": "2026-12-15T06:22:30.973135"
   }
 }
