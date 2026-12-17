@@ -94,7 +94,6 @@ def clean_script_for_speech(raw_text):
         return ""
     text = unicodedata.normalize("NFC", str(raw_text))
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
-    # অদৃশ্য ইউনিকোড ক্যারেক্টার রিমুভ (যা স্ক্রিনে □□□□ বক্স তৈরি করত)
     text = re.sub(r'[\u200b-\u200f\ufeff\u202a-\u202e\xa0]', ' ', text)
     text = re.sub(r'[\*\_\|\#\~`]', '', text)
     text = re.sub(r'\[.*?\]', '', text)
@@ -221,12 +220,6 @@ def number_to_bangla_words(n):
 
 
 def convert_all_numbers_in_script(text):
-    """
-    🌟 সংখ্যাকে নিখুঁত বাংলা কথায় রূপান্তর:
-    - ১,৪২,৪০০ এর মতো একাধিক কমা-যুক্ত সংখ্যা সঠিকভাবে পড়ে
-    - ১ম, ২য়, ৩য়, ৪র্থ, ১১তম ইত্যাদি ক্রমবাচক সংখ্যা সঠিকভাবে পড়ে (একম/চারর্থ বাগ ফিক্স)
-    - ৫৮,০১০/- কে ৫৮ হাজার দশ টাকা পড়ে
-    """
     if not text:
         return ""
     text = unicodedata.normalize("NFC", str(text))
@@ -234,24 +227,14 @@ def convert_all_numbers_in_script(text):
     text = re.sub(r'https?://\S+|wa\.me/\S+', '', text)
     text = re.sub(r'[\u200b-\u200f\ufeff\u202a-\u202e\xa0]', ' ', text)
 
-    # টাকার পেছনের /- বা /= বা ৳ চিহ্ন দূর করা
     text = re.sub(r'([0-9০-৯,]+)\s*(?:/=|/-|৳)(?:\s*টাকা)?', r'\1 টাকা', text)
     text = re.sub(r'৳\s*([0-9০-৯,]+)', r'\1 টাকা', text)
-
-    # সব কমা-যুক্ত সংখ্যা একত্র করা (যেমন ১,৪২,৪০০ -> ১৪২৪০০, ২৪,০০০ -> ২৪০০০)
     text = re.sub(r'(?<=[0-9০-৯]),(?=[0-9০-৯])', '', text)
-
-    # হোয়াটসঅ্যাপ নম্বর সুরক্ষিত করা
     text = re.sub(r'(\+?(?:88|৮৮)?[\s\-]*0?1[0-9০-৯][\s\-0-9০-৯]{7,11})', ' আমাদের হোয়াটসঅ্যাপ নম্বর ', text)
-
-    # শতাংশ ও প্লাস (+) রূপান্তর
     text = re.sub(r'([0-9০-৯]+(?:\.[0-9০-৯]+)?)\s*%', r'\1 শতাংশ', text)
     text = re.sub(r'([0-9০-৯]+)\s*\+', r'\1 প্লাস', text)
-
-    # রেঞ্জ রূপান্তর (ক্রমবাচক এর আগেই করতে হবে, যেমন ১১-২০তম -> ১১ থেকে ২০তম)
     text = re.sub(r'([0-9০-৯]+)\s*[-–—]\s*([0-9০-৯]+)', r'\1 থেকে \2', text)
 
-    # বাংলা ক্রমবাচক সংখ্যা (১ম -> প্রথম, ২য় -> দ্বিতীয়, ৪র্থ -> চতুর্থ ইত্যাদি)
     text = re.sub(
         r'(?<![0-9০-৯])(১ম|২য়|৩য়|৪র্থ|৫ম|৬ষ্ঠ|৭ম|৮ম|৯ম|১০ম)',
         lambda m: BN_ORDINALS.get(m.group(1), m.group(1)),
@@ -264,10 +247,8 @@ def convert_all_numbers_in_script(text):
         flags=re.I
     )
 
-    # "৬ নং" -> "৬ নম্বর"
     text = re.sub(r'([0-9০-৯]+)\s*নং(?=\s|[।,!?\)]|$)', r'\1 নম্বর', text)
 
-    # "১১তম" / "২০তম" -> "এগারোতম" / "বিশতম"
     def tomo_repl(m):
         try:
             val = en_bn_to_int(m.group(1))
@@ -277,7 +258,6 @@ def convert_all_numbers_in_script(text):
 
     text = re.sub(r'([0-9০-৯]+)\s*তম', tomo_repl, text)
 
-    # দশমিক সংখ্যা (যেমন ৩.৫০ -> তিন দশমিক পাঁচ শূন্য)
     def dec_repl(m):
         try:
             left = number_to_bangla_words(en_bn_to_int(m.group(1)))
@@ -288,7 +268,6 @@ def convert_all_numbers_in_script(text):
 
     text = re.sub(r'([0-9০-৯]+)\.([0-9০-৯]+)', dec_repl, text)
 
-    # পূর্ণসংখ্যাকে বাংলায় পড়া
     def num_repl(m):
         num_str = m.group(0)
         if len(num_str) > 9:
@@ -343,11 +322,10 @@ def parse_json_safely(raw_text):
     cleaned = re.sub(r'<think>.*?</think>', '', str(raw_text), flags=re.DOTALL).strip()
     cleaned = re.sub(r'```(?:json)?', '', cleaned, flags=re.I).replace('```', '').strip()
 
-    for candidate in (cleaned,):
-        try:
-            return json.loads(candidate)
-        except Exception:
-            pass
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
 
     start_idx = cleaned.find('{')
     if start_idx != -1:
@@ -420,7 +398,7 @@ def _encode_images_base64(img_paths, max_images=3):
 
 
 # =========================================================================
-# 🌟 কেন্দ্রীয় এআই এক্সিকিউশন গেটওয়ে
+# 🌟 কেন্দ্রীয় এআই এক্সিকিউশন গেটওয়ে (8192 output tokens যাতে থিংকিং মডেলে JSON না কাটে)
 # =========================================================================
 
 def _call_openrouter(prompt, json_mode=True, b64_images=None, text_fallback=True):
@@ -448,10 +426,10 @@ def _call_openrouter(prompt, json_mode=True, b64_images=None, text_fallback=True
                     "model": v_model,
                     "messages": [{"role": "user", "content": vision_content}],
                     "temperature": 0.25,
-                    "max_tokens": 4500,
+                    "max_tokens": 8192,
                 }
                 try:
-                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=65)
+                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=75)
                     if resp.status_code == 200:
                         content_txt = resp.json()['choices'][0]['message']['content']
                         save_tracker_index("openrouter", actual_idx, total_or)
@@ -470,10 +448,10 @@ def _call_openrouter(prompt, json_mode=True, b64_images=None, text_fallback=True
                     "model": model_name,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.35 if json_mode else 0.4,
-                    "max_tokens": 4500,
+                    "max_tokens": 8192,
                 }
                 try:
-                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=65)
+                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=75)
                     if resp.status_code == 200:
                         content_txt = resp.json()['choices'][0]['message']['content']
                         save_tracker_index("openrouter", actual_idx, total_or)
@@ -506,10 +484,10 @@ def _call_ollama_cloud(prompt, json_mode=True, b64_images=None, text_fallback=Tr
                     "model": v_model,
                     "messages": [{"role": "user", "content": prompt, "images": b64_images}],
                     "stream": False,
-                    "options": {"temperature": 0.25, "num_predict": 4500},
+                    "options": {"temperature": 0.25, "num_predict": 8192},
                 }
                 try:
-                    resp = requests.post(OLLAMA_CHAT_URL, headers=headers, json=payload, timeout=65)
+                    resp = requests.post(OLLAMA_CHAT_URL, headers=headers, json=payload, timeout=75)
                     if resp.status_code == 200:
                         content_txt = resp.json().get("message", {}).get("content", "").strip()
                         save_tracker_index("ollama", actual_idx, total_ollama)
@@ -530,10 +508,10 @@ def _call_ollama_cloud(prompt, json_mode=True, b64_images=None, text_fallback=Tr
                     "model": model_name,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.35 if json_mode else 0.4, "num_predict": 4500},
+                    "options": {"temperature": 0.35 if json_mode else 0.4, "num_predict": 8192},
                 }
                 try:
-                    resp = requests.post(OLLAMA_CHAT_URL, headers=headers, json=payload, timeout=65)
+                    resp = requests.post(OLLAMA_CHAT_URL, headers=headers, json=payload, timeout=75)
                     if resp.status_code == 200:
                         content_txt = resp.json().get("message", {}).get("content", "").strip()
                         save_tracker_index("ollama", actual_idx, total_ollama)
@@ -566,12 +544,12 @@ def _call_groq(prompt, json_mode=True):
                 "model": g_model,
                 "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
                 "temperature": 0.35 if json_mode else 0.4,
-                "max_tokens": 4500,
+                "max_tokens": 8192,
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
             try:
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=55)
+                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=65)
                 if resp.status_code == 200:
                     content_txt = resp.json()['choices'][0]['message']['content']
                     save_tracker_index("groq", actual_idx, total_groq)
@@ -601,10 +579,10 @@ def _call_cerebras(prompt, json_mode=True):
                 "model": c_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.35 if json_mode else 0.4,
-                "max_tokens": 4500,
+                "max_tokens": 8192,
             }
             try:
-                resp = requests.post("https://api.cerebras.ai/v1/chat/completions", headers=headers, json=payload, timeout=50)
+                resp = requests.post("https://api.cerebras.ai/v1/chat/completions", headers=headers, json=payload, timeout=60)
                 if resp.status_code == 200:
                     content_txt = resp.json()['choices'][0]['message']['content']
                     save_tracker_index("cerebras", actual_idx, total_cerebras)
@@ -633,7 +611,7 @@ def _call_gemini(prompt, json_mode=True, b64_images=None):
     for actual_idx, g_key in gemini_order:
         for g_model in GEMINI_TEXT_MODELS:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={g_key}"
-            gen_cfg = {"temperature": 0.25 if b64_images else 0.35, "maxOutputTokens": 4500}
+            gen_cfg = {"temperature": 0.25 if b64_images else 0.35, "maxOutputTokens": 8192}
             if json_mode:
                 gen_cfg["responseMimeType"] = "application/json"
             body = {
@@ -641,7 +619,7 @@ def _call_gemini(prompt, json_mode=True, b64_images=None):
                 "generationConfig": gen_cfg,
             }
             try:
-                resp = requests.post(url, headers={"Content-Type": "application/json"}, json=body, timeout=60)
+                resp = requests.post(url, headers={"Content-Type": "application/json"}, json=body, timeout=70)
                 if resp.status_code == 200:
                     text_res = resp.json()['candidates'][0]['content']['parts'][0]['text']
                     save_tracker_index("gemini_text", actual_idx, total_gemini)
@@ -714,7 +692,6 @@ def _enrich_verified_data_from_text(vd, title, article_text):
     if not vd.get("organization"):
         vd["organization"] = vd["org_short"]
 
-    # শূন্যপদ রিকভারি
     tv = strip_unwanted_chars(vd.get("total_vacancies") or "")
     if not tv or tv in ("বিভিন্ন পদ", "নির্ধারিত", "বিজ্ঞপ্তি অনুযায়ী"):
         m_vac = re.search(r'(?:মোট|সর্বমোট)?\s*([০-৯0-9]+\s*(?:টি|জন))(?:\s*(?:শূন্য)?পদে|\s*লোক|\s*প্রার্থী)', combined_text)
@@ -724,7 +701,6 @@ def _enrich_verified_data_from_text(vd, title, article_text):
             tv = m_vac.group(1).strip()
     vd["total_vacancies"] = _clean_concise_field(tv, max_len=24)
 
-    # আবেদনের শেষ সময় রিকভারি
     dl = strip_unwanted_chars(vd.get("deadline") or "")
     generic_dls = {"", "নির্ধারিত সময়সীমা", "নির্ধারিত সময়", "বিজ্ঞপ্তি অনুযায়ী", "চলমান"}
     if dl in generic_dls:
@@ -741,7 +717,6 @@ def _enrich_verified_data_from_text(vd, title, article_text):
             dl = strip_unwanted_chars(m_dl.group(1))
     vd["deadline"] = _clean_concise_field(dl or "নির্ধারিত সময়সীমা", max_len=42)
 
-    # প্রতিটি পদের ফিল্ড কনসাইজ ও পরিষ্কার রাখা যাতে ভিজুয়ালে ওভারফ্লো না হয়
     cleaned_posts = []
     for p in (vd.get("posts") or [])[:16]:
         if not isinstance(p, dict):
@@ -946,28 +921,23 @@ Return strictly valid JSON:
 
 
 def generate_segmented_script_from_verified_data(verified_data, title, article_text):
-    """
-    🌟 অডিও-ভিজুয়াল ১০০% সিঙ্ক নিশ্চিত করার জন্য প্রতিটি দৃশ্য অনুযায়ী আলাদা JSON সেগমেন্টে স্ক্রিপ্ট জেনারেট করে।
-    """
     print("🎙️ [STEP 2] Generating scene-locked segmented Bengali voiceover script...")
     posts = (verified_data.get("posts") or [])[:16]
     data_str = json.dumps(verified_data, ensure_ascii=False, indent=2)
 
     if len(posts) == 1:
-        expected_post_count = 2
         post_mapping_guide = (
             'Because there is 1 post entry, "post_scripts" MUST have EXACTLY 2 strings:\n'
             '  - post_scripts[0]: Discuss ONLY the post name/grade, vacancy count, salary scale, and key job duties (DO NOT mention qualification or fee here).\n'
             '  - post_scripts[1]: Discuss ONLY the educational qualification, experience, and application fee for this post.'
         )
     else:
-        expected_post_count = len(posts)
         lines = [
             f'  - post_scripts[{i}]: Discuss ONLY Post #{i+1} ("{p.get("post_name", "")}"). '
             f'Speak in this exact order: (a) post name, grade & vacancy count, (b) salary scale, (c) job duties, (d) educational qualification & experience, (e) application fee. Do NOT talk about any other post in this item!'
             for i, p in enumerate(posts)
         ]
-        post_mapping_guide = f'"post_scripts" MUST be a JSON array of EXACTLY {expected_post_count} strings matching posts 0..{expected_post_count - 1}:\n' + "\n".join(lines)
+        post_mapping_guide = f'"post_scripts" MUST be a JSON array of EXACTLY {len(posts)} strings matching posts 0..{len(posts) - 1}:\n' + "\n".join(lines)
 
     prompt = f"""You are an expert Bangladeshi job circular YouTube presenter.
 Write a crisp, natural, 100% factual spoken Bengali voiceover script divided into EXACT scene-aligned JSON fields so each spoken segment syncs 1-to-1 with its on-screen motion graphics scene.
@@ -1034,7 +1004,6 @@ Return strictly valid JSON:
             segments.append({"id": "post_0_part1", "text": fb_map["post_0_part1"]})
             segments.append({"id": "post_0_part2", "text": fb_map["post_0_part2"]})
     else:
-        # যদি AI সবগুলো পদকে ১-২টি স্ট্রিংয়ে মার্জ করে ফেলে, তাহলে ডুপ্লিকেট এড়াতে সম্পূর্ণ ফলব্যাক ব্যবহার
         if len(posts) >= 3 and len(raw_posts) < len(posts) - 1:
             print(f"⚠️ AI returned {len(raw_posts)} post segments for {len(posts)} posts; using exact 1-to-1 fallback posts.")
             for i in range(len(posts)):
@@ -1066,21 +1035,36 @@ def generate_seo_metadata(verified_data, title):
     total_vac = verified_data.get("total_vacancies", "")
     org = verified_data.get("organization", title)
     job_cat = verified_data.get("job_category", "চাকরির খবর")
+    deadline = verified_data.get("deadline", "")
+    curr_year = str(datetime.now().year)
 
     prompt = f"""Generate YouTube SEO metadata in JSON for this job circular:
+Current Year: {curr_year}
 Organization: "{org}"
 Category: "{job_cat}"
 Title: "{title}"
+Deadline: "{deadline}"
 Key Posts: "{posts_summary}"
 Total Vacancies: "{total_vac}"
 
+CRITICAL RULE: Always use the CURRENT/CIRCULAR year ({curr_year} / ২০২৬) — NEVER write old years like 2023, 2024, or 2025 in the title or description!
+
 Return strictly valid JSON:
 {{
-  "optimized_title": "High-CTR Bengali YouTube Title under 95 chars featuring organization and total vacancies (with 🔥 or 🚨)",
+  "optimized_title": "High-CTR Bengali YouTube Title under 95 chars featuring organization, year {curr_year}, and total vacancies (with 🔥 or 🚨)",
   "video_description": "Helpful Bengali description summarizing all posts, qualifications, fee info, deadline, and WhatsApp contact to apply: wa.me/8801540503092",
   "specific_tags": ["8 to 12 relevant Bengali & English SEO tags without commas"]
 }}"""
-    return execute_ai_query(prompt, json_mode=True)
+    res = execute_ai_query(prompt, json_mode=True)
+    if res and isinstance(res, dict):
+        opt = str(res.get("optimized_title") or "")
+        # টাইটেলে ভুল করে পুরনো বছর (2023/2024/2025) চলে এলে আসল বছর দিয়ে ঠিক করা
+        if opt and not any(y in f"{title} {deadline}" for y in ("2023", "2024", "2025", "২০২৩", "২০২৪", "২০২৫")):
+            opt = re.sub(r'\b202[3-5]\b', curr_year, opt)
+            bn_curr_year = curr_year.translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+            opt = re.sub(r'২০২[৩-৫]', bn_curr_year, opt)
+            res["optimized_title"] = opt
+    return res
 
 
 def _normalize_thumb_meta(raw_res, verified_data, clean_title, fallback_layout):
