@@ -17,6 +17,10 @@ KERNEL_SLUG_BASE = os.environ.get("KAGGLE_WORKER_SLUG", "indicf5-tts-worker").st
 DATASET_SLUG = os.environ.get("KAGGLE_DATASET_SLUG", "yusufadnan/indicf5-bd-fast").strip() or "yusufadnan/indicf5-bd-fast"
 
 
+class KaggleQuotaExceededError(RuntimeError):
+    pass
+
+
 _GPU_WORKER_TEMPLATE = r'''import json
 import os
 import sys
@@ -384,8 +388,29 @@ print(f"✅ Total Dual-GPU Wall Time: {round(time.time() - t_boot, 1)}s")
 '''
 
 
-def _run_kaggle(args: List[str], stdin_text: Optional[str] = None) -> str:
-    if not os.environ.get("KAGGLE_API_TOKEN") and not (Path.home() / ".kaggle" / "kaggle.json").exists():
+def _get_kaggle_accounts() -> List[tuple[str, Optional[str]]]:
+    """একাধিক Kaggle অ্যাকাউন্ট (KAGGLE_ACCOUNTS="user1:token1\nuser2:token2") অথবা ডিফল্ট একক অ্যাকাউন্ট রিটার্ন করে"""
+    raw_multi = os.environ.get("KAGGLE_ACCOUNTS", "").strip()
+    accounts: List[tuple[str, Optional[str]]] = []
+    if raw_multi:
+        for line in raw_multi.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            uname, tok = line.split(":", 1)
+            if uname.strip() and tok.strip():
+                accounts.append((uname.strip(), tok.strip()))
+    if not accounts:
+        tok = os.environ.get("KAGGLE_API_TOKEN", "").strip() or None
+        accounts.append((KAGGLE_USERNAME, tok))
+    return accounts
+
+
+def _run_kaggle(args: List[str], stdin_text: Optional[str] = None, env_override: Optional[Dict[str, str]] = None) -> str:
+    env = os.environ.copy()
+    if env_override:
+        env.update(env_override)
+    if not env.get("KAGGLE_API_TOKEN") and not (Path.home() / ".kaggle" / "kaggle.json").exists():
         raise RuntimeError("KAGGLE_API_TOKEN সেট করা নেই! GitHub Secrets-এ KAGGLE_API_TOKEN যোগ করুন।")
     cmd = [sys.executable, "-m", "kaggle", *args]
     proc = subprocess.run(
@@ -394,30 +419,31 @@ def _run_kaggle(args: List[str], stdin_text: Optional[str] = None) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Kaggle CLI ত্রুটি ({' '.join(args)}):\n{proc.stdout}")
     return proc.stdout
 
 
-def _delete_kernel_safely(kernel_id: str):
+def _delete_kernel_safely(kernel_id: str, env_override: Optional[Dict[str, str]] = None):
     """আটকে থাকা বা পুরনো জব ডিলিট করে GPU স্লট ফ্রি করে"""
     try:
-        _run_kaggle(["kernels", "delete", kernel_id, "-y"], stdin_text="yes\n")
+        _run_kaggle(["kernels", "delete", kernel_id, "-y"], stdin_text="yes\n", env_override=env_override)
         print(f"🧹 [Kaggle Cleanup] Deleted kernel '{kernel_id}' to free GPU slot.")
         time.sleep(5)
     except Exception:
         pass
 
 
-def _cleanup_stale_workers():
+def _cleanup_stale_workers(username: str, env_override: Optional[Dict[str, str]] = None):
     """আগের কোনো রানে জব QUEUED হয়ে থাকলে সেটি পরিষ্কার করে"""
     for suffix in ("", "-r2", "-r3"):
-        kid = f"{KAGGLE_USERNAME}/{KERNEL_SLUG_BASE}{suffix}"
+        kid = f"{username}/{KERNEL_SLUG_BASE}{suffix}"
         try:
-            st = _run_kaggle(["kernels", "status", kid]).lower()
+            st = _run_kaggle(["kernels", "status", kid], env_override=env_override).lower()
             if any(x in st for x in ("queued", "running", "error", "cancel")):
-                _delete_kernel_safely(kid)
+                _delete_kernel_safely(kid, env_override=env_override)
         except Exception:
             pass
 
@@ -517,13 +543,19 @@ def _build_worker_script(
     return script
 
 
-def _push_with_fallback_slug(job_dir: Path, base_script: str, run_timeout_sec: int) -> str:
-    """কোনো কারণে স্লাগ আটকে থাকলে বিকল্প স্লাগে পুশ করে"""
+def _push_with_fallback_slug(
+    job_dir: Path,
+    base_script: str,
+    run_timeout_sec: int,
+    username: str,
+    env_override: Optional[Dict[str, str]] = None,
+) -> str:
+    """কোনো কারণে স্লাগ আটকে থাকলে বিকল্প স্লাগে পুশ করে; কোটা শেষ হলে দ্রুত জানায়"""
     suffixes = ("", "-r2", "-r3")
     last_err = None
     for suffix in suffixes:
         slug = f"{KERNEL_SLUG_BASE}{suffix}"
-        kernel_id = f"{KAGGLE_USERNAME}/{slug}"
+        kernel_id = f"{username}/{slug}"
         metadata = {
             "id": kernel_id,
             "title": f"IndicF5 TTS Worker{suffix.upper()}",
@@ -543,11 +575,24 @@ def _push_with_fallback_slug(job_dir: Path, base_script: str, run_timeout_sec: i
         (job_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         (job_dir / "tts_job.py").write_text(base_script, encoding="utf-8")
         try:
-            push_out = _run_kaggle(["kernels", "push", "-p", str(job_dir), "-t", str(run_timeout_sec + 1200)])
+            push_out = _run_kaggle(
+                ["kernels", "push", "-p", str(job_dir), "-t", str(run_timeout_sec + 1200)],
+                env_override=env_override,
+            )
             print("  ", push_out.strip())
+            low = push_out.lower()
+            if "maximum weekly" in low or "quota" in low:
+                raise KaggleQuotaExceededError(f"Kaggle weekly GPU quota reached for '{username}': {push_out.strip()}")
+            if "kernel push error" in low or ("error" in low and "successfully pushed" not in low):
+                raise RuntimeError(push_out.strip())
             return kernel_id
+        except KaggleQuotaExceededError:
+            raise
         except Exception as exc:
             last_err = exc
+            low_exc = str(exc).lower()
+            if "maximum weekly" in low_exc or "quota" in low_exc:
+                raise KaggleQuotaExceededError(str(exc))
             print(f"⚠️ Slug '{kernel_id}' push failed ({exc}). Trying next slug...")
     raise RuntimeError(f"Kaggle push failed on all slugs: {last_err}")
 
@@ -563,7 +608,7 @@ def generate_voices_batch(
     poll_interval: int = 15,
     max_attempts: int = 3,
     retry_interval_sec: int = 1200,
-    run_timeout_sec: int = 2400,
+    run_timeout_sec: int = 5400,
 ) -> Dict[str, Path]:
     if not tasks:
         return {}
@@ -593,81 +638,99 @@ def generate_voices_batch(
     script_kb = len(script_code.encode("utf-8")) / 1024.0
     print(f"📦 [Kaggle TTS] Worker script payload: {script_kb:.1f} KB (Kaggle 1024 KB limit)")
 
-    _cleanup_stale_workers()
+    accounts = _get_kaggle_accounts()
+    last_error = None
 
-    for attempt in range(1, max_attempts + 1):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            job_dir = tmp_path / "job"
-            dl_dir = tmp_path / "out"
-            job_dir.mkdir()
-            dl_dir.mkdir()
+    for acc_idx, (acc_user, acc_token) in enumerate(accounts, 1):
+        env_override = {"KAGGLE_USERNAME": acc_user}
+        if acc_token:
+            env_override["KAGGLE_API_TOKEN"] = acc_token
 
-            print(f"\n🚀 [Kaggle TTS | Attempt {attempt}/{max_attempts}] Pushing {len(tasks)} script(s) (T4 x2 | nfe={nfe_step} | speed={speech_speed})...")
-            attempt_start = time.time()
-            active_kernel_id = _push_with_fallback_slug(job_dir, script_code, run_timeout_sec)
+        _cleanup_stale_workers(acc_user, env_override=env_override)
 
-            running_started_at = None
-            time.sleep(10)
+        for attempt in range(1, max_attempts + 1):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                job_dir = tmp_path / "job"
+                dl_dir = tmp_path / "out"
+                job_dir.mkdir()
+                dl_dir.mkdir()
 
-            while True:
-                status_out = _run_kaggle(["kernels", "status", active_kernel_id]).strip()
-                elapsed = int(time.time() - attempt_start)
-                print(f"⏳ [Attempt {attempt}/{max_attempts} | {elapsed}s]: {status_out}")
-                lower = status_out.lower()
-
-                if "complete" in lower:
-                    print("📥 [Kaggle TTS] Downloading generated audio bundle...")
-                    _run_kaggle(["kernels", "output", active_kernel_id, "-p", str(dl_dir)])
-
-                    zip_path = dl_dir / "audio_bundle.zip"
-                    if not zip_path.exists():
-                        raise FileNotFoundError(
-                            f"audio_bundle.zip পাওয়া যায়নি! ফাইলসমূহ: {[p.name for p in dl_dir.iterdir()]}"
-                        )
-
-                    result_paths: Dict[str, Path] = {}
-                    with zipfile.ZipFile(zip_path, "r") as zf:
-                        zf.extractall(out_dir)
-                        for item in tasks:
-                            fname = item["filename"]
-                            result_paths[fname] = out_dir / fname
-
-                    print(f"✅ [Kaggle TTS] All {len(tasks)} audio file(s) ready on Attempt #{attempt}!")
-                    return result_paths
-
-                if "error" in lower or "cancel" in lower:
-                    log_txt = ""
-                    try:
-                        _run_kaggle(["kernels", "output", active_kernel_id, "-p", str(dl_dir)])
-                        log_files = list(dl_dir.glob("*.log"))
-                        log_txt = log_files[0].read_text(encoding="utf-8", errors="ignore")[-1500:] if log_files else ""
-                    except Exception:
-                        pass
-                    print(f"❌ [Attempt {attempt} Error]: {status_out}\n{log_txt}")
-                    _delete_kernel_safely(active_kernel_id)
+                print(f"\n🚀 [Kaggle TTS | Account {acc_idx}/{len(accounts)} ({acc_user}) | Attempt {attempt}/{max_attempts}] Pushing {len(tasks)} script(s) (T4 x2 | nfe={nfe_step} | speed={speech_speed})...")
+                attempt_start = time.time()
+                try:
+                    active_kernel_id = _push_with_fallback_slug(
+                        job_dir, script_code, run_timeout_sec, acc_user, env_override=env_override
+                    )
+                except KaggleQuotaExceededError as qe:
+                    print(f"⛔ [Kaggle Quota] {qe}")
+                    last_error = qe
                     break
 
-                if "running" in lower:
-                    if running_started_at is None:
-                        running_started_at = time.time()
-                        print(f"⚡ [Attempt {attempt}] GPU RUNNING শুরু হয়েছে!")
-                    if time.time() - running_started_at > run_timeout_sec:
-                        print(f"⏰ [Attempt {attempt}] Running timeout ({run_timeout_sec}s) পার হয়েছে।")
-                        _delete_kernel_safely(active_kernel_id)
+                running_started_at = None
+                time.sleep(10)
+
+                while True:
+                    status_out = _run_kaggle(["kernels", "status", active_kernel_id], env_override=env_override).strip()
+                    elapsed = int(time.time() - attempt_start)
+                    print(f"⏳ [Attempt {attempt}/{max_attempts} | {elapsed}s]: {status_out}")
+                    lower = status_out.lower()
+
+                    if "complete" in lower:
+                        print("📥 [Kaggle TTS] Downloading generated audio bundle...")
+                        _run_kaggle(["kernels", "output", active_kernel_id, "-p", str(dl_dir)], env_override=env_override)
+
+                        zip_path = dl_dir / "audio_bundle.zip"
+                        if not zip_path.exists():
+                            raise FileNotFoundError(
+                                f"audio_bundle.zip পাওয়া যায়নি! ফাইলসমূহ: {[p.name for p in dl_dir.iterdir()]}"
+                            )
+
+                        result_paths: Dict[str, Path] = {}
+                        with zipfile.ZipFile(zip_path, "r") as zf:
+                            zf.extractall(out_dir)
+                            for item in tasks:
+                                fname = item["filename"]
+                                result_paths[fname] = out_dir / fname
+
+                        print(f"✅ [Kaggle TTS] All {len(tasks)} audio file(s) ready on Attempt #{attempt}!")
+                        return result_paths
+
+                    if "error" in lower or "cancel" in lower:
+                        log_txt = ""
+                        try:
+                            _run_kaggle(["kernels", "output", active_kernel_id, "-p", str(dl_dir)], env_override=env_override)
+                            log_files = list(dl_dir.glob("*.log"))
+                            log_txt = log_files[0].read_text(encoding="utf-8", errors="ignore")[-1500:] if log_files else ""
+                        except Exception:
+                            pass
+                        print(f"❌ [Attempt {attempt} Error]: {status_out}\n{log_txt}")
+                        _delete_kernel_safely(active_kernel_id, env_override=env_override)
+                        last_error = RuntimeError(status_out)
                         break
-                else:
-                    if time.time() - attempt_start >= retry_interval_sec:
-                        print(f"⏰ [Attempt {attempt}] ২০ মিনিট ধরে QUEUED অবস্থায় আছে। বাতিল করে পরের চেষ্টা করা হচ্ছে...")
-                        _delete_kernel_safely(active_kernel_id)
-                        break
 
-                time.sleep(poll_interval)
+                    if "running" in lower:
+                        if running_started_at is None:
+                            running_started_at = time.time()
+                            print(f"⚡ [Attempt {attempt}] GPU RUNNING শুরু হয়েছে!")
+                        if time.time() - running_started_at > run_timeout_sec:
+                            print(f"⏰ [Attempt {attempt}] Running timeout ({run_timeout_sec}s) পার হয়েছে।")
+                            _delete_kernel_safely(active_kernel_id, env_override=env_override)
+                            last_error = TimeoutError("Kaggle GPU running timeout")
+                            break
+                    else:
+                        if time.time() - attempt_start >= retry_interval_sec:
+                            print(f"⏰ [Attempt {attempt}] ২০ মিনিট ধরে QUEUED অবস্থায় আছে। বাতিল করে পরের চেষ্টা করা হচ্ছে...")
+                            _delete_kernel_safely(active_kernel_id, env_override=env_override)
+                            last_error = TimeoutError("Kaggle queue timeout")
+                            break
 
-        if attempt < max_attempts:
-            remaining_wait = int(retry_interval_sec - (time.time() - attempt_start))
-            if remaining_wait > 10:
-                print(f"⏱️ পরবর্তী চেষ্টার আগে {remaining_wait} সেকেন্ড অপেক্ষা করা হচ্ছে...")
-                time.sleep(remaining_wait)
+                    time.sleep(poll_interval)
 
-    raise RuntimeError(f"Kaggle {max_attempts} বার (২০ মিনিট পরপর) চেষ্টা করেও GPU পায়নি।")
+            if attempt < max_attempts:
+                remaining_wait = int(retry_interval_sec - (time.time() - attempt_start))
+                if remaining_wait > 10:
+                    print(f"⏱️ পরবর্তী চেষ্টার আগে {remaining_wait} সেকেন্ড অপেক্ষা করা হচ্ছে...")
+                    time.sleep(remaining_wait)
+
+    raise RuntimeError(f"Kaggle ব্যর্থ হয়েছে ({last_error})।")
