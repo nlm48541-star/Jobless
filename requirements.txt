@@ -9,7 +9,8 @@ Pillow
 requests
 numpy<2.0.0
 fonttools
-ninada
+huggingface_hub
+ninada>=5.1.2
 onnxruntime
 soundfile
 scipy
