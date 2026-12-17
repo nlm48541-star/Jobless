@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
 os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "300"
 
+_TINY_TTS_INSTANCE = None
 _NINADA_INSTANCE = None
 
 PHONE_DIGIT_WORDS = {
@@ -45,11 +47,13 @@ COMMON_ENG_TO_BN = {
     "online": "অনলাইন", "email": "ইমেইল", "circular": "সার্কুলার",
     "job": "জব", "bank": "ব্যাংক", "diploma": "ডিপ্লোমা",
     "sms": "এসএমএস", "cv": "সিভি", "nid": "এনআইডি",
-    "bepza": "বেপজা", "biwtc": "বিআইডব্লিউটিসি", "bcs": "বিসিএস",
-    "brta": "বিআরটিএ", "bmet": "বিএমইটি", "pwd": "পিডব্লিউডি",
-    "desco": "ডেসকো", "bpdb": "বিপিডিবি", "pgcb": "পিজিসিবি",
-    "reb": "আরইবি", "ntrca": "এনটিআরসিএ", "dpe": "ডিপিই",
-    "lgd": "এলজিডি", "hr": "এইচআর", "it": "আইটি",
+    "bepza": "বেপজা", "biwtc": "বিআইডব্লিউটিসি", "biwta": "বিআইডব্লিউটিএ",
+    "bitac": "বিটাক", "bcs": "বিসিএস", "brta": "বিআরটিএ",
+    "bmet": "বিএমইটি", "pwd": "পিডব্লিউডি", "desco": "ডেসকো",
+    "bpdb": "বিপিডিবি", "pgcb": "পিজিসিবি", "reb": "আরইবি",
+    "ntrca": "এনটিআরসিএ", "dpe": "ডিপিই", "lgd": "এলজিডি",
+    "hr": "এইচআর", "it": "আইটি", "word": "ওয়ার্ড",
+    "processing": "প্রসেসিং", "computer": "কম্পিউটার",
     "ltd": "লিমিটেড", "limited": "লিমিটেড", "tax": "ট্যাক্স",
     "grade": "গ্রেড", "post": "পোস্ট", "office": "অফিস",
     "dhaka": "ঢাকা", "bogra": "বগুড়া", "bd": "বিডি"
@@ -152,19 +156,42 @@ def clean_script_for_speech(raw_text):
     text = re.sub(r'https?://\S+|wa\.me/\S+', '', text)
     text = convert_all_numbers_to_bangla_words(text)
     text = re.sub(r'[\*\_\|\#\~\[\]\{\}\<\>\@\$\^\&\+\=\_\\\/\(\)]', ' ', text)
-    # শুধুমাত্র বাংলা বর্ণমালা ও বিরামচিহ্ন রাখা (ইংরেজি অক্ষরে Ninada-র বিকৃতি দূর করে)
+    # শুধুমাত্র বিশুদ্ধ বাংলা বর্ণমালা ও বিরামচিহ্ন রাখা
     text = re.sub(r'[^\u0980-\u09FF\s,।?!]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text
 
 
-def _get_ninada_tts():
-    global _NINADA_INSTANCE
-    if _NINADA_INSTANCE is None:
-        from ninada import Ninada
-        print("  [🎙️ Ninada TTS] Initializing Ninada v5 (lang='bn', voice='male')...")
-        _NINADA_INSTANCE = Ninada(lang="bn")
-    return _NINADA_INSTANCE
+# =========================================================================
+# 🌟 অডিও মাস্টারিং হেল্পারসমূহ
+# =========================================================================
+
+def _apply_studio_mastering(raw_wav_path: Path, out_audio_path: Path):
+    """IndicF5 / Indic Tiny TTS-এর ২৪ kHz অডিওতে ব্রডকাস্ট স্টুডিও EQ ও Loudnorm"""
+    out_audio_path.parent.mkdir(parents=True, exist_ok=True)
+    if not shutil.which("ffmpeg"):
+        shutil.copy2(raw_wav_path, out_audio_path)
+        return
+
+    af_chain = (
+        "highpass=f=75,"
+        "equalizer=f=220:t=q:w=1.2:g=1.8,"
+        "equalizer=f=6000:t=q:w=1.5:g=-1.5,"
+        "acompressor=threshold=-20dB:ratio=2.2:attack=10:release=120,"
+        "loudnorm=I=-14:TP=-1.0:LRA=9"
+    )
+    is_mp3 = str(out_audio_path).lower().endswith(".mp3")
+
+    cmd = ["ffmpeg", "-y", "-i", str(raw_wav_path), "-af", af_chain]
+    if is_mp3:
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "1"])
+    else:
+        cmd.extend(["-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1"])
+    cmd.append(str(out_audio_path))
+
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode != 0 or not out_audio_path.exists() or out_audio_path.stat().st_size < 1000:
+        shutil.copy2(raw_wav_path, out_audio_path)
 
 
 def _apply_ninada_tempo_and_mastering(raw_wav_path: Path, out_audio_path: Path):
@@ -193,44 +220,159 @@ def _apply_ninada_tempo_and_mastering(raw_wav_path: Path, out_audio_path: Path):
         shutil.copy2(raw_wav_path, out_audio_path)
 
 
-def _finalize_kaggle_audio(raw_wav_path: Path, out_audio_path: Path):
-    """Kaggle IndicF5 থেকে পাওয়া WAV-কে স্টুডিও মাস্টারিং ও PCM_16 WAV / 320k MP3 ফরম্যাটে সেভ করে"""
-    out_audio_path.parent.mkdir(parents=True, exist_ok=True)
-    if not shutil.which("ffmpeg"):
-        shutil.copy2(raw_wav_path, out_audio_path)
-        return
+# =========================================================================
+# 🌟 ব্যাকআপ ইঞ্জিন ১: Indic Tiny TTS Bengali (ONNX CPU — আসল ২৪kHz স্টুডিও পুরুষ ভয়েস)
+# =========================================================================
 
-    af_chain = (
-        "highpass=f=75,"
-        "equalizer=f=220:t=q:w=1.2:g=1.8,"
-        "equalizer=f=6000:t=q:w=1.5:g=-1.5,"
-        "acompressor=threshold=-20dB:ratio=2.2:attack=10:release=120,"
-        "loudnorm=I=-14:TP=-1.0:LRA=9"
-    )
-    is_mp3 = str(out_audio_path).lower().endswith(".mp3")
+def _get_indic_tiny_tts():
+    global _TINY_TTS_INSTANCE
+    if _TINY_TTS_INSTANCE is None:
+        from huggingface_hub import snapshot_download
+        print("  [🎙️ Indic Tiny TTS] Downloading/Loading AI4Bharat Rasa 24kHz Bengali ONNX (male)...")
+        folder = snapshot_download(
+            "sulabhkatiyar/indic-tiny-tts-bengali",
+            ignore_patterns=["*.safetensors"],
+        )
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
+        from indic_tiny_tts import TinyTTSOnnx
+        _TINY_TTS_INSTANCE = TinyTTSOnnx.from_pretrained(folder)
+    return _TINY_TTS_INSTANCE
 
-    cmd = ["ffmpeg", "-y", "-i", str(raw_wav_path), "-af", af_chain]
-    if is_mp3:
-        cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "1"])
-    else:
-        cmd.extend(["-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1"])
-    cmd.append(str(out_audio_path))
 
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode != 0 or not out_audio_path.exists() or out_audio_path.stat().st_size < 1000:
-        if is_mp3:
-            fallback_cmd = [
-                "ffmpeg", "-y", "-i", str(raw_wav_path),
-                "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "1",
-                str(out_audio_path),
-            ]
-            subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            shutil.copy2(raw_wav_path, out_audio_path)
+def _tiny_tts_render_text_to_mastered_wav(tts, speech_text, raw_wav_path: Path, out_wav_path: Path):
+    import numpy as np
+    import soundfile as sf
+
+    wav = tts.synthesize(speech_text, voice="male")
+    wav_np = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if len(wav_np) < 1000:
+        return False
+
+    sf.write(str(raw_wav_path), wav_np, 24000, subtype="PCM_16")
+    _apply_studio_mastering(raw_wav_path, out_wav_path)
+    return out_wav_path.exists() and out_wav_path.stat().st_size > 1000
+
+
+def synthesize_with_indic_tiny_tts(speech_text, output_audio_path, segments=None, timings_output_path=None):
+    """
+    🌟 প্রধান CPU ব্যাকআপ ইঞ্জিন: sulabhkatiyar/indic-tiny-tts-bengali (ONNX Runtime)
+    AI4Bharat Rasa ২৪ kHz বাংলা পুরুষ স্টুডিও ভয়েসে সরাসরি CPU-তে স্পষ্ট ও স্বাভাবিক অডিও + timings.json তৈরি করে।
+    """
+    print("\n--- [BACKUP AUDIO #1] Indic Tiny TTS Bengali (24kHz Rasa Studio Male ONNX) ---")
+    if not speech_text and not segments:
+        return False
+
+    out_wav = Path(output_audio_path).resolve()
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    tmp_files = []
+
+    for attempt in range(2):
+        try:
+            import numpy as np
+            import soundfile as sf
+
+            tts = _get_indic_tiny_tts()
+            start_t = time.time()
+
+            if segments and isinstance(segments, list):
+                sr_final = 24000
+                inter_pause = np.zeros(int(sr_final * 0.28), dtype=np.float32)
+                seg_arrays = []
+                seg_timings = []
+                cursor_samples = 0
+                total_segs = len(segments)
+
+                for s_idx, seg in enumerate(segments):
+                    seg_id = str(seg.get("id", f"seg_{s_idx}"))
+                    seg_text = clean_script_for_speech(seg.get("text", ""))
+                    seg_raw = out_wav.with_name(f"{out_wav.stem}_tiny_s{s_idx:03d}_raw.wav")
+                    seg_mastered = out_wav.with_name(f"{out_wav.stem}_tiny_s{s_idx:03d}_master.wav")
+                    tmp_files.extend([seg_raw, seg_mastered])
+
+                    seg_arr = None
+                    if seg_text and _tiny_tts_render_text_to_mastered_wav(tts, seg_text, seg_raw, seg_mastered):
+                        data, d_sr = sf.read(str(seg_mastered), dtype="float32")
+                        if int(d_sr) == sr_final and len(data) > 0:
+                            seg_arr = np.asarray(data, dtype=np.float32).reshape(-1)
+
+                    if seg_arr is None or len(seg_arr) == 0:
+                        seg_arr = np.zeros(int(sr_final * 0.5), dtype=np.float32)
+
+                    seg_start = cursor_samples / float(sr_final)
+                    seg_arrays.append(seg_arr)
+                    cursor_samples += len(seg_arr)
+
+                    if s_idx < total_segs - 1:
+                        seg_arrays.append(inter_pause)
+                        cursor_samples += len(inter_pause)
+
+                    seg_end = cursor_samples / float(sr_final)
+                    seg_timings.append({
+                        "id": seg_id,
+                        "start": round(seg_start, 4),
+                        "end": round(seg_end, 4),
+                        "duration": round(seg_end - seg_start, 4),
+                    })
+
+                merged_all = np.concatenate(seg_arrays) if len(seg_arrays) > 1 else seg_arrays[0]
+                sf.write(str(out_wav), merged_all, sr_final, subtype="PCM_16")
+
+                t_path = Path(timings_output_path) if timings_output_path else Path(str(out_wav) + ".timings.json")
+                t_path.parent.mkdir(parents=True, exist_ok=True)
+                t_path.write_text(
+                    json.dumps(
+                        {
+                            "sample_rate": sr_final,
+                            "total_duration": round(cursor_samples / float(sr_final), 4),
+                            "segments": seg_timings,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                tmp_wav = out_wav.with_suffix(".tiny_raw.wav")
+                tmp_files.append(tmp_wav)
+                if not _tiny_tts_render_text_to_mastered_wav(tts, speech_text, tmp_wav, out_wav):
+                    raise RuntimeError("Indic Tiny TTS returned empty audio")
+
+            if out_wav.exists() and out_wav.stat().st_size > 1000:
+                audio_mb = round(out_wav.stat().st_size / (1024 * 1024), 2)
+                dur = round(time.time() - start_t, 2)
+                print(f"  ✅ [Indic Tiny TTS SUCCESS] Studio audio ready! ({audio_mb} MB in {dur}s)")
+                return True
+
+        except Exception as e:
+            print(f"  ⚠️ [Indic Tiny TTS Attempt #{attempt+1}] {e}")
+            time.sleep(1.5)
+        finally:
+            for tf in tmp_files:
+                try:
+                    if Path(tf).exists():
+                        Path(tf).unlink()
+                except Exception:
+                    pass
+            tmp_files = []
+
+    return False
+
+
+# =========================================================================
+# 🌟 ব্যাকআপ ইঞ্জিন ২: Ninada v5 (জরুরি ফলব্যাক)
+# =========================================================================
+
+def _get_ninada_tts():
+    global _NINADA_INSTANCE
+    if _NINADA_INSTANCE is None:
+        from ninada import Ninada
+        print("  [🎙️ Ninada TTS] Initializing Ninada v5 (lang='bn', voice='male')...")
+        _NINADA_INSTANCE = Ninada(lang="bn")
+    return _NINADA_INSTANCE
 
 
 def _ninada_render_text_to_mastered_wav(tts, speech_text, raw_wav_path: Path, out_wav_path: Path):
-    """একটি সম্পূর্ণ অংশ/সেগমেন্টকে Ninada-র নিজস্ব স্মুথ সিন্থেসিস + স্টুডিও মাস্টারিং দিয়ে তৈরি করে"""
     import numpy as np
     import soundfile as sf
 
@@ -274,11 +416,7 @@ def _ninada_render_text_to_mastered_wav(tts, speech_text, raw_wav_path: Path, ou
 
 
 def synthesize_with_ninada_fallback(speech_text, output_audio_path, segments=None, timings_output_path=None):
-    """
-    🌟 ব্যাকআপ অডিও ইঞ্জিন: Ninada v5 (Male) + স্টুডিও মাস্টারিং
-    সরাসরি GitHub Actions CPU-তে পরিষ্কার বাংলা ও স্টুডিও EQ সহ অডিও + নির্ভুল timings.json তৈরি করে।
-    """
-    print("\n--- [BACKUP AUDIO] Ninada v5 (Male | Mastered + atempo=0.92) ---")
+    print("\n--- [BACKUP AUDIO #2] Ninada v5 (Male | Mastered + atempo=0.92) ---")
     if not speech_text and not segments:
         return False
 
@@ -382,10 +520,15 @@ def synthesize_with_ninada(speech_text, output_audio_path):
     return synthesize_with_ninada_fallback(speech_text, output_audio_path)
 
 
+# =========================================================================
+# 🌟 মূল ব্যাচ অডিও পাইপলাইন
+# =========================================================================
+
 def generate_voiceover_batch_pipeline(batch_items, batch_work_dir):
     """
-    ১. প্রাইমারি: Kaggle IndicF5_Bangladeshi (সব অডিও ও সেগমেন্ট মাত্র ১টি ব্যাচ রিকোয়েস্টে ডুয়াল-T4 GPU-তে, nfe_step=64)
-    ২. ব্যাকআপ: Ninada v5 Male (স্টুডিও মাস্টার্ড — Kaggle অফলাইন বা ব্যর্থ হলে GitHub Actions CPU-তে)
+    ১. প্রাইমারি: Kaggle IndicF5_Bangladeshi (ডুয়াল-T4 GPU, nfe_step=64)
+    ২. ব্যাকআপ #১: Indic Tiny TTS Bengali ONNX (CPU, AI4Bharat Rasa ২৪kHz স্টুডিও পুরুষ ভয়েস)
+    ৩. ব্যাকআপ #২: Ninada v5 Male (জরুরি ফলব্যাক)
     """
     if not batch_items:
         return {}
@@ -417,7 +560,7 @@ def generate_voiceover_batch_pipeline(batch_items, batch_work_dir):
         })
 
     print("\n" + "=" * 65)
-    print("🎙️ [AUDIO ENGINE] Primary: Kaggle IndicF5_Bangladeshi (nfe=64) | Backup: Ninada v5 (Mastered)")
+    print("🎙️ [AUDIO ENGINE] Primary: Kaggle IndicF5 (nfe=64) | Backup: Indic Tiny TTS (Rasa ONNX)")
     print(f"📦 Total Scripts Queued: {len(cleaned_tasks)}")
     for idx, t in enumerate(cleaned_tasks, 1):
         seg_info = f" | {len(t['segments'])} segments" if t["segments"] else ""
@@ -452,7 +595,7 @@ def generate_voiceover_batch_pipeline(batch_items, batch_work_dir):
             src = generated_map.get(t["filename"])
             dst = Path(t["target_path"]).resolve()
             if src and Path(src).exists() and Path(src).stat().st_size > 1000:
-                _finalize_kaggle_audio(Path(src), dst)
+                _apply_studio_mastering(Path(src), dst)
                 try:
                     Path(src).unlink()
                 except Exception:
@@ -471,21 +614,27 @@ def generate_voiceover_batch_pipeline(batch_items, batch_work_dir):
         if len(results) == len(cleaned_tasks):
             return results
     except Exception as e:
-        print(f"\n⚠️ [Kaggle TTS Failed] ({e}) — Switching to Ninada v5 (Mastered) backup...")
+        print(f"\n⚠️ [Kaggle TTS Unavailable] ({e}) — Switching to Indic Tiny TTS (Rasa ONNX) backup...")
 
-    # ২. ব্যাকআপ: Ninada v5 Male (Mastered)
+    # ২. ব্যাকআপ #১: Indic Tiny TTS Bengali ONNX + ব্যাকআপ #২: Ninada v5
     for t in cleaned_tasks:
         if t["filename"] in results:
             continue
         dst = t["target_path"]
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        if synthesize_with_ninada_fallback(
+        ok = synthesize_with_indic_tiny_tts(
             t["text"], dst,
             segments=t["segments"],
             timings_output_path=t["timings_target_path"],
-        ):
-            if os.path.exists(dst) and os.path.getsize(dst) > 1000:
-                results[t["filename"]] = dst
+        )
+        if not ok:
+            ok = synthesize_with_ninada_fallback(
+                t["text"], dst,
+                segments=t["segments"],
+                timings_output_path=t["timings_target_path"],
+            )
+        if ok and os.path.exists(dst) and os.path.getsize(dst) > 1000:
+            results[t["filename"]] = dst
 
     return results
 
